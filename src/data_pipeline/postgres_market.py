@@ -31,6 +31,13 @@ from data_pipeline.sources.tushare_src import TushareSource
 
 EXCHANGES = {"SSE": ".SH", "SZSE": ".SZ"}
 SOURCE_LIMIT = 6000
+HISTORICAL_STOCK_CODE = "300114.SZ"
+REPLACEMENT_STOCK_CODE = "302132.SZ"
+STOCK_CODE_CHANGE_DATE = date(2025, 2, 17)
+STOCK_CODE_CHANGE_NOTICE = (
+    "https://disc.static.szse.cn/disc/disk03/finalpage/2025-02-15/"
+    "cedb693a-f5ee-4463-9682-ea33d406b569.PDF"
+)
 SCHEMA_COMPONENT = "a_share_daily"
 PUBLICATION_LOCK = 811402986858541052
 MARKET_RELATIONS = {PUBLICATION, INSTRUMENT, FACTOR_DEFINITION, FACTOR_VALUE} | {
@@ -41,6 +48,10 @@ MARKET_RELATIONS = {PUBLICATION, INSTRUMENT, FACTOR_DEFINITION, FACTOR_VALUE} | 
 class BatchError(ValueError):
     """A batch does not meet the publication contract."""
 
+    def __init__(self, message: str, *, details: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.details = details or {}
+
 
 @dataclass(frozen=True)
 class MarketBatch:
@@ -48,6 +59,7 @@ class MarketBatch:
     end: date
     observed_at: datetime
     frames: dict[Dataset, pl.DataFrame]
+    resolved_alias_days: tuple[date, ...] = ()
 
     def digest(self) -> str:
         digest = hashlib.sha256()
@@ -85,7 +97,63 @@ def _checked(frame: pl.DataFrame, dataset: Dataset) -> pl.DataFrame:
     return frame
 
 
-def collect_market(source: TushareSource, start: date, end: date) -> MarketBatch:
+def _align_stock_alias(
+    day: date, bars: pl.DataFrame, factors: pl.DataFrame
+) -> tuple[pl.DataFrame, pl.DataFrame, bool]:
+    historical = bars.filter(pl.col("ts_code") == HISTORICAL_STOCK_CODE)
+    replacement = bars.filter(pl.col("ts_code") == REPLACEMENT_STOCK_CODE)
+    if day >= STOCK_CODE_CHANGE_DATE:
+        if historical.height:
+            raise BatchError(
+                "Unexpected old stock code after its change",
+                details={"trade_date": day.isoformat()},
+            )
+        return bars, factors, False
+    if replacement.height and (
+        not historical.height
+        or not historical.drop("ts_code").equals(replacement.drop("ts_code"))
+    ):
+        raise BatchError(
+            "Stock alias price or volume conflict",
+            details={"trade_date": day.isoformat()},
+        )
+    if not historical.height:
+        return bars, factors, False
+    old_factor = factors.filter(pl.col("ts_code") == HISTORICAL_STOCK_CODE)
+    new_factor = factors.filter(pl.col("ts_code") == REPLACEMENT_STOCK_CODE)
+    if (
+        old_factor.height
+        and new_factor.height
+        and not old_factor.drop("ts_code").equals(new_factor.drop("ts_code"))
+    ):
+        raise BatchError(
+            "Stock alias adjustment conflict", details={"trade_date": day.isoformat()}
+        )
+    if not old_factor.height and new_factor.height:
+        factors = pl.concat(
+            [
+                factors,
+                new_factor.with_columns(pl.lit(HISTORICAL_STOCK_CODE).alias("ts_code")),
+            ],
+            how="vertical_relaxed",
+        )
+        repaired = True
+    else:
+        repaired = False
+    return (
+        bars.filter(pl.col("ts_code") != REPLACEMENT_STOCK_CODE),
+        factors,
+        repaired or bool(replacement.height),
+    )
+
+
+def collect_market(
+    source: TushareSource,
+    start: date,
+    end: date,
+    *,
+    reconcile_stock_code: bool = False,
+) -> MarketBatch:
     """Fetch a bounded daily batch with no database write or calendar fallback."""
     if end < start or (end - start).days >= 31:
         raise BatchError("Choose an inclusive range of one to 31 calendar days")
@@ -131,6 +199,7 @@ def collect_market(source: TushareSource, start: date, end: date) -> MarketBatch
         for exchange in EXCHANGES
     }
     bars, adjustments = [], []
+    resolved_alias_days = []
     for day in sorted(set.union(*open_sets.values())):
         compact = day.strftime("%Y%m%d")
         suffixes = [
@@ -145,6 +214,10 @@ def collect_market(source: TushareSource, start: date, end: date) -> MarketBatch
         bar = raw_bars.filter(
             pl.any_horizontal([pl.col("ts_code").str.ends_with(s) for s in suffixes])
         )
+        if reconcile_stock_code:
+            bar, raw_adj, reconciled = _align_stock_alias(day, bar, raw_adj)
+            if reconciled:
+                resolved_alias_days.append(day)
         if any(not bar["ts_code"].str.ends_with(suffix).any() for suffix in suffixes):
             raise BatchError(f"An open exchange has no daily bars on {day}")
         joined = bar.select("ts_code").join(
@@ -160,7 +233,15 @@ def collect_market(source: TushareSource, start: date, end: date) -> MarketBatch
             )
         adj = raw_adj.join(bar.select(DAILY.key), on=DAILY.key, how="semi")
         if adj.height != bar.height:
-            raise BatchError(f"Some daily bars have no adjustment factor on {day}")
+            missing = bar.join(adj.select(ADJUSTMENT.key), on=DAILY.key, how="anti")
+            raise BatchError(
+                f"Some daily bars have no adjustment factor on {day}",
+                details={
+                    "trade_date": day.isoformat(),
+                    "missing_count": missing.height,
+                    "codes": missing["ts_code"].head(20).to_list(),
+                },
+            )
         # Normalize money to the storage scale before hashing or conflict comparison.
         bar = bar.with_columns(pl.col("amount").cast(pl.String).cast(pl.Decimal(20, 4)))
         bars.append(bar)
@@ -177,6 +258,7 @@ def collect_market(source: TushareSource, start: date, end: date) -> MarketBatch
         end,
         datetime.now(UTC),
         {dataset: frame.sort(dataset.key) for dataset, frame in frames.items()},
+        tuple(resolved_alias_days),
     )
 
 

@@ -23,6 +23,7 @@ DATASET_LABELS = {
 }
 LOG_ROOT = Path(__file__).resolve().parents[1] / "logs" / "market-data"
 PIT_VISIBILITY = "historical_source_snapshot_not_strict_pit"
+RECENT_SCOPE = "2020+"
 
 # This catalog also supplies the human reference printed by "reasons".
 REASONS = {
@@ -65,6 +66,38 @@ REASONS = {
     ),
     "DEPENDENCY_UNAVAILABLE": ("运行环境", "脚本依赖无法导入，请检查 postgres extra。"),
     "NOT_ATTEMPTED": ("流程", "该阶段尚未执行。"),
+    "INSTRUMENT_IDENTITY_CONFLICT": (
+        "证券身份",
+        "证券代码变更前后的同日报价或因子无法对齐。",
+    ),
+    "QFQ_COVERAGE_GAP": (
+        "Tushare 前复权",
+        "前复权快照和已发布日线的业务键覆盖不一致。",
+    ),
+    "QFQ_VERIFIED": ("Tushare 前复权", "单独发布的前复权快照已通过 PostgreSQL 回读。"),
+    "RETENTION_SCHEMA_UNAVAILABLE": (
+        "PostgreSQL",
+        "归档或供应商前复权的表及权限无法初始化。",
+    ),
+    "ARCHIVE_REQUIRED": ("DuckDB", "当前目标含 2020 年前的行情，切换前需要完整归档。"),
+    "SCOPE_MISMATCH": ("DuckDB", "目标行情日期与所选研究范围不一致。"),
+    "ARCHIVE_RANGE_MISMATCH": (
+        "2010 归档",
+        "格式切换要求源行情是核实过的 2010 年研究库。",
+    ),
+    "ARCHIVE_SOURCE_CHANGED": (
+        "2010 归档",
+        "待切换的旧 DuckDB 与已验收归档的内容不同。",
+    ),
+    "ARCHIVE_VERIFICATION_FAILED": (
+        "PostgreSQL 归档",
+        "旧库归档的完整性或逐块读回校验失败。",
+    ),
+    "ARCHIVED": ("PostgreSQL 归档", "旧 DuckDB 的完整快照及校验和已回读。"),
+    "CANDIDATE_VERIFICATION_FAILED": ("DuckDB", "候选库的读回或结构验收失败。"),
+    "CUTOVER_FAILED": ("DuckDB", "候选库切换到原路径失败。"),
+    "CUTOVER_ACCESS_DENIED": ("DuckDB", "系统拒绝在目标路径替换 DuckDB 文件。"),
+    "CUTOVER_STATE_UNKNOWN": ("DuckDB", "文件替换完成后的读回状态需要核查。"),
     "PG_BLOCKED": ("流程", "PostgreSQL 或输入验收失败，跳过本地同步。"),
     "SYNC_DISABLED": ("流程", "已使用 --no-sync 跳过本地同步。"),
     "NOT_PUBLISHED": ("流程", "仅验收模式，跳过发布后的写入。"),
@@ -330,6 +363,8 @@ def parser() -> argparse.ArgumentParser:
         sub.add_argument("--end", type=date.fromisoformat)
         sub.add_argument("--env-file", type=Path)
         sub.add_argument("--confirm-prod", action="store_true")
+        sub.add_argument("--scope", choices=("2010", RECENT_SCOPE), default="2010")
+        sub.add_argument("--replace-market-db", action="store_true")
     update_parser.add_argument("--publish", action="store_true")
     update_parser.add_argument("--strict-pit", action="store_true")
     update_parser.add_argument("--no-sync", action="store_true")
@@ -345,6 +380,131 @@ def parser() -> argparse.ArgumentParser:
     report_parser.add_argument("run_id")
     report_parser.add_argument("--write", action="store_true")
     return root
+
+
+def recent(
+    args: argparse.Namespace, report: dict[str, Any], env: str, apply: bool
+) -> None:
+    from data_pipeline.guards import RECENT_FIRST_DATE
+    from data_pipeline.postgres_connection import postgres_environment
+    from data_pipeline.sources.tushare_src import TushareSource
+    from market_duckdb_cutover import ensure_retention_schema
+    from market_history import (
+        HistoryError,
+        check_range,
+        print_progress,
+        publish_raw_history,
+    )
+    from market_rebuild import resolve_source, sync_recent
+    from market_vendor_qfq import publish_vendor_month
+    from validate_publish_market import DEFAULT_ENV_FILE
+
+    report["scope"] = RECENT_SCOPE
+    report["vendor_qfq"] = stage("SKIPPED", "NOT_ATTEMPTED")
+    report["archive"] = stage("SKIPPED", "NOT_ATTEMPTED")
+    updating = args.command == "update"
+    try:
+        start, end = check_range(args.start, args.end)
+        if (
+            args.replace_market_db
+            and (not apply or env != "prod" or start != RECENT_FIRST_DATE)
+        ) or (not updating and args.mode != "append"):
+            raise HistoryError("INVALID_ARGUMENT", "duckdb")
+        if args.env_file is not None and not args.env_file.is_file():
+            raise HistoryError("CONFIG_ERROR", "postgresql")
+        environment = postgres_environment(args.env_file or DEFAULT_ENV_FILE)
+        version = args.version if not updating else None
+        if updating:
+            monthly = publish_raw_history(
+                start,
+                end,
+                env_file=args.env_file,
+                publish=args.publish,
+                strict_pit=args.strict_pit,
+            )
+            if not args.publish:
+                report["postgresql"] = stage(
+                    "SKIPPED", "VALIDATED", range=date_range(start, end)
+                )
+                report["duckdb"] = stage("SKIPPED", "NOT_PUBLISHED")
+                return
+            version = max(item["version"] for item in monthly)
+            report["postgresql"] = stage(
+                "PASS",
+                "PUBLISHED",
+                version=version,
+                range=date_range(start, end),
+                months=monthly,
+                visibility=PIT_VISIBILITY,
+            )
+            ensure_retention_schema(environment)
+            source = TushareSource(
+                token=environment.get("TUSHARE_TOKEN"), calls_per_minute=100
+            )
+            vendor_months = []
+            for item in monthly:
+                first = date.fromisoformat(item["start"])
+                last = date.fromisoformat(item["end"])
+                revision, count = publish_vendor_month(
+                    environment, source, first, last, item["version"]
+                )
+                event = {
+                    "start": item["start"],
+                    "end": item["end"],
+                    "version": revision,
+                    "rows": count,
+                    "input_version": item["version"],
+                }
+                vendor_months.append(event)
+                print_progress({"stage": "vendor_qfq", **event})
+            report["vendor_qfq"] = stage(
+                "PASS",
+                "QFQ_VERIFIED",
+                months=vendor_months,
+                range=date_range(start, end),
+            )
+            if args.no_sync:
+                report["duckdb"] = stage("SKIPPED", "SYNC_DISABLED")
+                return
+        snapshot = resolve_source(environment, start, end, version)
+        if not updating:
+            report["postgresql"] = stage(
+                "PASS",
+                "SNAPSHOT_VERIFIED",
+                version=snapshot.raw_version,
+                range=date_range(start, end),
+                visibility=PIT_VISIBILITY,
+            )
+            report["vendor_qfq"] = stage(
+                "PASS",
+                "QFQ_VERIFIED",
+                versions=list(snapshot.vendor_versions),
+                range=date_range(start, end),
+            )
+        result = sync_recent(
+            environment, snapshot, env=env, apply=apply, replace=args.replace_market_db
+        )
+        archive = result.pop("archive", None)
+        if archive is not None:
+            report["archive"] = stage("PASS", "ARCHIVED", **archive)
+        report["duckdb"] = stage(
+            "PASS",
+            "SYNCED" if apply else "PREVIEW",
+            mode="replace" if args.replace_market_db else "append",
+            env=env,
+            version=snapshot.raw_version,
+            range=date_range(start, end),
+            applied=apply,
+            counts=result,
+        )
+    except HistoryError as exc:
+        report[exc.stage] = stage(
+            "FAILPART" if exc.evidence.get("confirmed_months") else "FAILALL",
+            exc.code,
+            details=exc.evidence,
+        )
+    except Exception:
+        report["duckdb"] = stage("FAILALL", "REVIEW_REQUIRED")
 
 
 def print_reasons(codes: list[str]) -> int:
@@ -378,12 +538,18 @@ def render_report(report: dict[str, Any]) -> str:
     pg = report["postgresql"]
     local = report["duckdb"]
     dataset = DATASET_LABELS.get(report["dataset"], report["dataset"])
-    for label, value in (
-        ("PostgreSQL", pg),
-        (f"market.duckdb({local.get('mode', 'append')})", local),
-    ):
+    phases = [("PostgreSQL", pg)]
+    if "vendor_qfq" in report:
+        phases.append(("Tushare 前复权", report["vendor_qfq"]))
+    if "archive" in report:
+        phases.append(("2010 PostgreSQL 归档", report["archive"]))
+    phases.append((f"market.duckdb({local.get('mode', 'append')})", local))
+    for label, value in phases:
         span = value.get("range") or {}
-        dates = f"{span['start']} 至 {span['end']}" if span else "—"
+        if isinstance(span, dict) and span:
+            dates = f"{span['start']} 至 {span['end']}"
+        else:
+            dates = " 至 ".join(span) if span else "—"
         reason = value["reason_detail"]
         code = reason.get("reported_code", reason["code"])
         rows.append(
@@ -439,8 +605,12 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
         not updating and args.mode == "override" and (not apply or args.start is None)
     ):
         report["duckdb"] = stage("FAILALL", "INVALID_ARGUMENT")
+    elif args.replace_market_db and args.scope != RECENT_SCOPE:
+        report["duckdb"] = stage("FAILALL", "INVALID_ARGUMENT")
     elif env == "prod" and apply and not args.confirm_prod:
         report["duckdb"] = stage("FAILALL", "UNAUTHORIZED_WRITE")
+    elif args.scope == RECENT_SCOPE:
+        recent(args, report, env, apply)
     elif updating:
         update(args, report)
     else:
@@ -454,9 +624,15 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
             mode=args.mode,
             env_file=args.env_file,
         )
-    pg, local = report["postgresql"], report["duckdb"]
-    statuses = {pg["status"], local["status"]}
-    if "FAILALL" in statuses:
+    pg = report["postgresql"]
+    statuses = {
+        entry["status"]
+        for name in ("postgresql", "duckdb", "vendor_qfq", "archive")
+        if (entry := report.get(name)) is not None
+    }
+    if "FAILPART" in statuses:
+        report["status"] = "FAILPART"
+    elif "FAILALL" in statuses:
         report["status"] = "FAILPART" if "PASS" in statuses else "FAILALL"
     elif "PASS" in statuses or pg["reason"] == "VALIDATED":
         report["status"] = "PASS"

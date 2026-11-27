@@ -325,3 +325,15 @@ JSON 分别报告 PostgreSQL 和 DuckDB 阶段，汇总状态为 `PASS`、`FAILP
 例如 `SOURCE_NULL`、`DUPLICATE_KEY`、`INFO_LEAKAGE`。未登记原因以
 `REVIEW_REQUIRED` 提示人工核对。操作入口见 [更新 Skill](skills/quant-market-publish/SKILL.md)
 和 [同步 Skill](skills/quant-market-sync/SKILL.md)。
+
+### 2020 年起的沪深日频
+
+使用 `update --scope 2020+ --start 2020-01-01 --end YYYY-MM-DD --publish` 按月验收与发布。
+已有完整月批在重跑时通过覆盖检查。使用 `sync --scope 2020+` 和同一范围，从 PostgreSQL
+固定版本读回原始量价、复权因子和 Tushare `stk_factor` 前复权快照。供应商快照按
+`available_at` 过滤，历史回溯的观察时间不能用于早于该时点的回测。
+
+2010 正式文件切换须显式设置 `--env prod --confirm-prod --apply --replace-market-db`。
+完整文件按 SHA-256 写入 PostgreSQL `archive.market_duckdb_snapshot` 与分块表，并保留
+本地副本。新文件从 PostgreSQL 回读后验收，再替换已确认的原路径。可通过
+`MARKET_CUTOVER_WORK_DIR` 选择已有的同卷暂存目录。

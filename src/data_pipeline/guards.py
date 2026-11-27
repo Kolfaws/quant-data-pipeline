@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import os
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import data_pipeline.config  # noqa: F401  # 导入即加载 .env（真实环境变量优先）
@@ -25,6 +25,8 @@ from data_pipeline.db import ConfigError
 
 #: 当前 2010 研究库允许写入的最后日期（含）。
 RESEARCH_LAST_DATE: date = date(2010, 12, 31)
+RECENT_SCOPE = "2020+"
+RECENT_FIRST_DATE = date(2020, 1, 1)
 
 #: 正式库/测试库路径环境变量及其兼容旧名。
 _PROD_DB_ENV: tuple[str, ...] = ("MARKET_DB_PATH", "DUCKDB_PATH")
@@ -33,8 +35,19 @@ _TEST_DB_ENV: tuple[str, ...] = ("MARKET_TEST_DB_PATH", "DUCKDB_TEST_PATH")
 __all__ = [
     "RESEARCH_LAST_DATE",
     "enforce_research_2010_gate",
+    "market_scope_bounds",
     "require_market_db_path",
 ]
+
+
+def market_scope_bounds(scope: str, today: date) -> tuple[date, date]:
+    """Return the inclusive data window for a supported publication scope."""
+    finished = today - timedelta(days=1)
+    if scope == "2010":
+        return date(2010, 1, 1), min(RESEARCH_LAST_DATE, finished)
+    if scope == RECENT_SCOPE:
+        return RECENT_FIRST_DATE, finished
+    raise ConfigError("Unknown market data scope")
 
 
 def _env_value(names: tuple[str, ...]) -> str | None:

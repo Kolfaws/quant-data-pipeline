@@ -28,6 +28,7 @@ import duckdb
 import polars as pl
 
 from data_pipeline.core.errors import ConfigError, FetchError
+from data_pipeline.guards import RECENT_SCOPE, market_scope_bounds
 from data_pipeline.postgres_connection import connect_postgres, postgres_environment
 from data_pipeline.postgres_market import (
     ADJUSTMENT,
@@ -37,6 +38,10 @@ from data_pipeline.postgres_market import (
     EXCHANGES,
     PUBLICATION,
     STOCK,
+    HISTORICAL_STOCK_CODE,
+    REPLACEMENT_STOCK_CODE,
+    STOCK_CODE_CHANGE_DATE,
+    STOCK_CODE_CHANGE_NOTICE,
     BatchError,
     MarketBatch,
     collect_market,
@@ -165,6 +170,11 @@ class MarketDataError(PublicationError):
     safe_message = "Market values violate the acceptance contract"
 
 
+class IdentityConflictError(MarketDataError):
+    code = "INSTRUMENT_IDENTITY_CONFLICT"
+    safe_message = "The source stock codes do not give an unambiguous history"
+
+
 class ValidationError(PublicationError):
     code = "VALIDATION_FAILED"
     exit_code = EXIT_DATA_CONTRACT
@@ -252,6 +262,7 @@ class RunConfig:
     publish: bool
     strict_pit: bool
     env_file: Path | None
+    scope: str = "2010"
 
     @property
     def mode(self) -> str:
@@ -287,13 +298,14 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument(
         "--start",
         type=_parse_date,
-        help="inclusive first day (requires --end); 2010 only",
+        help="inclusive first day (requires --end)",
     )
     root.add_argument(
         "--end",
         type=_parse_date,
-        help="inclusive last day (requires --start); 2010 only",
+        help="inclusive last day (requires --start)",
     )
+    root.add_argument("--scope", choices=("2010", RECENT_SCOPE), default="2010")
     root.add_argument(
         "--publish",
         action="store_true",
@@ -504,7 +516,7 @@ class Coverage:
 
 
 def read_coverage(connection: Any, start: date, end: date) -> Coverage:
-    """Read 2010 calendar and publication watermarks with SELECT-only SQL."""
+    """Read calendar and publication watermarks with SELECT-only SQL."""
     calendar = _relation(CALENDAR)
     try:
         rows = connection.execute(
@@ -589,19 +601,25 @@ class RangeResolution:
 def resolve_range(
     config: RunConfig, coverage: Coverage, *, today: date
 ) -> RangeResolution:
-    """Choose an explicit range or the first uncovered 2010 open day.
-
-    The first missing open day is selected directly; coverage holes are never
-    skipped, and a resolved window is at most 31 calendar days through
-    2010-12-31.
-    """
-    finished_before = today - timedelta(days=1)
-    ceiling = min(RESEARCH_LAST_DATE, finished_before)
-    if ceiling < RESEARCH_FIRST_DATE:
-        raise RangeError("No finished 2010 day is available in the current clock")
+    """Choose an explicit range or the first uncovered day in the scope."""
+    floor, ceiling = market_scope_bounds(config.scope, today)
+    if ceiling < floor:
+        raise RangeError("No finished day in the selected scope")
 
     if config.start is not None and config.end is not None:
         start, end = config.start, config.end
+        if (
+            config.scope == RECENT_SCOPE
+            and coverage.publications
+            and not coverage.missing_calendar_days
+            and set(coverage.open_days) <= coverage.covered_open_days
+        ):
+            return RangeResolution(
+                "up_to_date",
+                start,
+                end,
+                "calendar and every open day already published",
+            )
         return RangeResolution(
             "collect",
             start,
@@ -609,28 +627,24 @@ def resolve_range(
             "explicit bounds override watermark resolution",
         )
 
-    open_2010 = [
-        day
-        for day in coverage.open_days
-        if RESEARCH_FIRST_DATE <= day <= min(RESEARCH_LAST_DATE, finished_before)
-    ]
-    missing = [day for day in open_2010 if day not in coverage.covered_open_days]
+    open_days = [day for day in coverage.open_days if floor <= day <= ceiling]
+    missing = [day for day in open_days if day not in coverage.covered_open_days]
     missing.extend(day for day in coverage.missing_calendar_days if day <= ceiling)
-    if not missing and not open_2010:
-        raise CalendarError("PostgreSQL calendar has no finished open 2010 day")
+    if not missing and not open_days:
+        raise CalendarError("PostgreSQL calendar has no finished open day")
     if not missing:
         return RangeResolution(
             "up_to_date",
-            open_2010[0],
-            open_2010[-1],
-            "all finished 2010 open exchange-days have published bars and matching adjustment factors",
+            open_days[0],
+            open_days[-1],
+            "all finished open exchange-days have published bars and matching adjustment factors",
         )
     start = min(missing)
     # Do not re-collect open days that already have a later publication row.
     # Filling the first contiguous gap keeps the next run focused and avoids
     # overlapping a covered batch.
     next_covered = next(
-        (day for day in open_2010 if day > start and day in coverage.covered_open_days),
+        (day for day in open_days if day > start and day in coverage.covered_open_days),
         None,
     )
     end_ceiling = (
@@ -680,11 +694,13 @@ class ValidatingSource:
         start: date,
         end: date,
         today: date,
+        defer_listing_check: bool = False,
     ) -> None:
         self._source = source
         self.start = start
         self.end = end
         self.today = today
+        self.defer_listing_check = defer_listing_check
         self.calls = 0
         self._stock_codes: set[str] = set()
         self._stock_bounds: dict[str, tuple[date | None, date | None]] = {}
@@ -749,7 +765,8 @@ class ValidatingSource:
             self._check_calendar_dates(frame)
         elif requested_day is not None:
             self._check_requested_date(frame, dataset, requested_day)
-            self._check_bar_listing(frame, dataset)
+            if not self.defer_listing_check:
+                self._check_bar_listing(frame, dataset)
         if dataset is STOCK:
             self._check_stock_metadata(frame)
 
@@ -902,6 +919,10 @@ class ValidatingSource:
 def _translate_batch_error(exc: BatchError) -> PublicationError:
     """Map collect_market's generic messages to typed, safe categories."""
     message = str(exc).lower()
+    if "stock alias" in message or "old stock code" in message:
+        return IdentityConflictError(
+            "Stock code transition has inconsistent observations", details=exc.details
+        )
     if "duplicate" in message or "overlapping" in message:
         return DuplicateDataError("A business key or stock class is duplicated")
     if "missing required" in message:
@@ -923,7 +944,10 @@ def _translate_batch_error(exc: BatchError) -> PublicationError:
         or "no adjustment factor" in message
         or "incomplete or unexpected" in message
     ):
-        return NoDataError("Expected market data is missing for an open exchange day")
+        return NoDataError(
+            "Expected market data is missing for an open exchange day",
+            details=exc.details,
+        )
     return ValidationError("collect_market rejected the batch")
 
 
@@ -1159,11 +1183,13 @@ def _check_listing_bounds(
     bounds: Mapping[str, tuple[date | None, date | None]],
 ) -> None:
     unknown = 0
+    unknown_codes: set[str] = set()
     for ts_code, raw_day in frame.select("ts_code", "trade_date").iter_rows():
         day = raw_day.date() if isinstance(raw_day, datetime) else raw_day
         known = bounds.get(str(ts_code))
         if known is None:
             unknown += 1
+            unknown_codes.add(str(ts_code))
             continue
         list_date, delist_date = known
         if isinstance(list_date, datetime):
@@ -1183,7 +1209,7 @@ def _check_listing_bounds(
     if unknown:
         raise MarketDataError(
             f"{_relation(dataset)} contains codes absent from the stock reference",
-            details={"rows": unknown},
+            details={"rows": unknown, "codes": sorted(unknown_codes)[:20]},
         )
 
 
@@ -1377,15 +1403,18 @@ def _stage_and_verify(
     return tested, validation
 
 
-def accept_batch(batch: MarketBatch, *, today: date | None = None) -> Acceptance:
+def accept_batch(
+    batch: MarketBatch, *, today: date | None = None, scope: str = "2010"
+) -> Acceptance:
     """Run the complete isolated acceptance gate on exactly one MarketBatch."""
     today = today or _shanghai_today()
     if batch.end < batch.start:
         raise RangeError("Batch end precedes batch start")
     if (batch.end - batch.start).days >= MAX_RANGE_DAYS:
         raise RangeError("Batch range exceeds 31 inclusive calendar days")
-    if batch.start < RESEARCH_FIRST_DATE or batch.end > RESEARCH_LAST_DATE:
-        raise RangeError("Publication batches are limited to 2010 inclusive")
+    floor, ceiling = market_scope_bounds(scope, today)
+    if batch.start < floor or batch.end > ceiling:
+        raise RangeError("Publication batch is outside the selected research scope")
     if batch.end >= today:
         raise RangeError("Only Shanghai-finished days are eligible for publication")
 
@@ -1448,6 +1477,18 @@ def accept_batch(batch: MarketBatch, *, today: date | None = None) -> Acceptance
 
     daily = frames[DAILY]
     adjustments = frames[ADJUSTMENT]
+    if (
+        scope == RECENT_SCOPE
+        and HISTORICAL_STOCK_CODE not in bounds
+        and REPLACEMENT_STOCK_CODE in bounds
+    ):
+        # The issuer retained the same security at the code change. Keep the
+        # source reference table intact and bound the historical trading key.
+        listed, _ = bounds[REPLACEMENT_STOCK_CODE]
+        bounds[HISTORICAL_STOCK_CODE] = (
+            listed,
+            STOCK_CODE_CHANGE_DATE - timedelta(days=1),
+        )
     _check_bar_dates(daily, DAILY, batch.start, batch.end)
     _check_bar_dates(adjustments, ADJUSTMENT, batch.start, batch.end)
     if not open_days:
@@ -1547,6 +1588,21 @@ def _lineage(batch: MarketBatch, *, strict: bool) -> dict[str, Any]:
         "strict_pit_provable": False,
         "decision_cutoff": batch.end.isoformat(),
         "source_observed_at": batch.observed_at.isoformat(),
+        **(
+            {
+                "stock_code_reconciliation": {
+                    "historical_code": HISTORICAL_STOCK_CODE,
+                    "replacement_code": REPLACEMENT_STOCK_CODE,
+                    "effective_date": STOCK_CODE_CHANGE_DATE.isoformat(),
+                    "notice": STOCK_CODE_CHANGE_NOTICE,
+                    "trade_dates": [
+                        day.isoformat() for day in batch.resolved_alias_days
+                    ],
+                }
+            }
+            if batch.resolved_alias_days
+            else {}
+        ),
         "retrospective_fields": [
             "stock_reference.list_date",
             "stock_reference.delist_date",
@@ -1668,6 +1724,7 @@ def _verify_publication(
 
 # --------------------------------------------------------------------------- execution
 def _validate_explicit_range(config: RunConfig, *, today: date) -> None:
+    floor, ceiling = market_scope_bounds(config.scope, today)
     if (config.start is None) != (config.end is None):
         raise UsageError("--start and --end must be provided together")
     if config.start is None or config.end is None:
@@ -1676,8 +1733,8 @@ def _validate_explicit_range(config: RunConfig, *, today: date) -> None:
         raise RangeError("--start must not be after --end")
     if (config.end - config.start).days >= MAX_RANGE_DAYS:
         raise RangeError("Choose an inclusive range of one to 31 calendar days")
-    if config.start < RESEARCH_FIRST_DATE or config.end > RESEARCH_LAST_DATE:
-        raise RangeError("Explicit bounds must lie within 2010-01-01..2010-12-31")
+    if config.start < floor or config.end > ceiling:
+        raise RangeError("Explicit bounds must lie within the selected research scope")
     if config.end >= today:
         raise RangeError("Only Shanghai-finished days are eligible for publication")
 
@@ -1701,6 +1758,8 @@ def execute(config: RunConfig, report: ReportState) -> None:
 
     today = _shanghai_today()
     _validate_explicit_range(config, today=today)
+    floor, ceiling = market_scope_bounds(config.scope, today)
+    recent = config.scope == RECENT_SCOPE
     report.mode = config.mode
     report.start = config.start
     report.end = config.end
@@ -1708,8 +1767,8 @@ def execute(config: RunConfig, report: ReportState) -> None:
     environment = postgres_environment(config.env_file or DEFAULT_ENV_FILE)
     with connect_postgres("READER", environment) as reader, reader.transaction():
         reader.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        coverage_start = config.start or RESEARCH_FIRST_DATE
-        coverage_end = config.end or RESEARCH_LAST_DATE
+        coverage_start = config.start or floor
+        coverage_end = config.end or ceiling
         coverage = read_coverage(reader, coverage_start, coverage_end)
         report.coverage = coverage.summary(coverage_start, coverage_end)
         resolution = resolve_range(config, coverage, today=today)
@@ -1733,9 +1792,15 @@ def execute(config: RunConfig, report: ReportState) -> None:
     # established that work remains.
     logging.getLogger("data_pipeline.tushare").disabled = True
     source = TushareSource(token=environment.get("TUSHARE_TOKEN"))
-    proxy = ValidatingSource(source, start=start, end=end, today=today)
+    proxy = ValidatingSource(
+        source, start=start, end=end, today=today, defer_listing_check=recent
+    )
     try:
-        batch = collect_market(proxy, start, end)
+        batch = (
+            collect_market(proxy, start, end, reconcile_stock_code=True)
+            if recent
+            else collect_market(proxy, start, end)
+        )
     except BatchError as exc:
         raise _translate_batch_error(exc) from exc
     finally:
@@ -1745,7 +1810,7 @@ def execute(config: RunConfig, report: ReportState) -> None:
     if batch.end >= today:
         raise RangeError("Collected batch contains a day that is not finished")
 
-    acceptance = accept_batch(batch, today=today)
+    acceptance = accept_batch(batch, today=today, scope=config.scope)
     report.tested = acceptance.tested
     report.validation = acceptance.validation
     report.lineage = _lineage(batch, strict=config.strict_pit)
@@ -1852,6 +1917,7 @@ def main(argv: list[str] | None = None) -> int:
             publish=bool(args.publish),
             strict_pit=bool(args.strict_pit),
             env_file=args.env_file,
+            scope=args.scope,
         )
         execute(config, report)
     except PublicationError as exc:

@@ -174,9 +174,11 @@ def _publication_scope(connection: Any, version: int | None) -> tuple[int, date,
     """Resolve one fixed version and the common SSE/SZSE calendar interval."""
     if version is None:
         publication_sql = (
-            f"SELECT version_id FROM {PUBLICATION} " "ORDER BY version_id DESC LIMIT 1"
+            f"SELECT version_id FROM {PUBLICATION} "
+            "WHERE source='tushare' AND start_date<=%s AND end_date>=%s "
+            "ORDER BY version_id DESC LIMIT 1"
         )
-        publication_params: tuple[Any, ...] = ()
+        publication_params: tuple[Any, ...] = (RESEARCH_LAST_DATE, RESEARCH_FIRST_DATE)
     else:
         publication_sql = (
             f"SELECT version_id FROM {PUBLICATION} "
@@ -251,6 +253,8 @@ def _extract(
             )
             start, end = derived_start, derived_end
             _enforce_gate(target, end)
+        elif version is None:
+            version, _, _ = _publication_scope(connection, None)
         try:
             export_research(
                 connection,
@@ -1002,6 +1006,11 @@ def _sync_target(
     try:
         con = _open_duckdb(target, read_only=not apply)
         _verify_target(con)
+        latest_day = con.execute(
+            f"SELECT max(trade_date) FROM {names.FACT_DAILY}"
+        ).fetchone()[0]
+        if latest_day is not None and latest_day > RESEARCH_LAST_DATE:
+            raise SyncError("SCOPE_MISMATCH")
 
         if mode == "override":
             blocked = _local_research_tables(con)
