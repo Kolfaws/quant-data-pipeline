@@ -290,3 +290,38 @@ uv run --extra postgres python scripts/market_postgres.py init-nav
 uv run --extra postgres python scripts/market_postgres.py publish-nav --duckdb path/to/backtest.duckdb --run-id example --input-version 1
 uv run --extra postgres python scripts/market_postgres.py export-nav --run-id example --revision 1 --output nav.csv
 ```
+
+## 12. 行情更新与本地同步入口
+
+`update --publish` 通过隔离 DuckDB 验收后发布同一批数据，再按已确认的版本向测试
+DuckDB 补齐缺键。`--no-sync` 只更新 PostgreSQL。正式 DuckDB 的写入须显式选择
+目标并传 `--confirm-prod`。
+
+```powershell
+# 只验收（不写 PG、不同步）
+uv run --extra postgres python scripts/market_data.py update
+
+# 验收 + 发布 PG + 默认同步 test DuckDB append
+uv run --extra postgres python scripts/market_data.py update --publish
+
+# 仅本地同步：默认 append 预览；加 --apply 才写
+uv run --extra postgres python scripts/market_data.py sync --env test
+uv run --extra postgres python scripts/market_data.py sync --env test --apply
+
+# 查词典并查看某次运行的报告
+uv run python scripts/market_data.py reasons
+uv run python scripts/market_data.py report <run_id>
+```
+
+把 `<run_id>` 替换为 JSON 输出中的 `run_id`。
+
+append 保留本地独有记录，遇同键异值则整批拒绝。显式区间覆盖须给出
+`--mode override --start ... --end ... --apply`。存在本地因子、派生结果或研究表时会阻断。
+通过检查后先备份，再替换范围内的数据。
+
+JSON 分别报告 PostgreSQL 和 DuckDB 阶段，汇总状态为 `PASS`、`FAILPART`、
+`FAILALL` 或 `SKIPPED`。每次运行保存 `logs/market-data/<run_id>.json`，
+`report --write` 另存 Markdown。用 `reasons <code>` 查询原因和来源，
+例如 `SOURCE_NULL`、`DUPLICATE_KEY`、`INFO_LEAKAGE`。未登记原因以
+`REVIEW_REQUIRED` 提示人工核对。操作入口见 [更新 Skill](skills/quant-market-publish/SKILL.md)
+和 [同步 Skill](skills/quant-market-sync/SKILL.md)。
