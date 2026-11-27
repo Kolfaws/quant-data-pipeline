@@ -818,7 +818,7 @@ def test_publication_scope_uses_common_market_interval() -> None:
     assert end == date(2010, 12, 31)
     assert connection.calls[0][0].endswith("REPEATABLE READ, READ ONLY")
     assert "ORDER BY version_id DESC" in connection.calls[1][0]
-    assert connection.calls[1][1] == ()
+    assert connection.calls[1][1] == (RESEARCH_LAST_DATE, date(2010, 1, 1))
     assert connection.calls[2][1][-1] == RESEARCH_LAST_DATE
 
 
