@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from data_pipeline.guards import EXTENDED_SCOPES, POSTGRES_HISTORY_SCOPE, RECENT_SCOPE
+
 DATASET = "price-volume"
 DATASET_LABELS = {
     DATASET: "量价数据-Daily",
@@ -23,7 +25,6 @@ DATASET_LABELS = {
 }
 LOG_ROOT = Path(__file__).resolve().parents[1] / "logs" / "market-data"
 PIT_VISIBILITY = "historical_source_snapshot_not_strict_pit"
-RECENT_SCOPE = "2020+"
 
 # This catalog also supplies the human reference printed by "reasons".
 REASONS = {
@@ -103,6 +104,7 @@ REASONS = {
     ),
     "PG_BLOCKED": ("流程", "PostgreSQL 或输入验收失败，跳过本地同步。"),
     "SYNC_DISABLED": ("流程", "已使用 --no-sync 跳过本地同步。"),
+    "POSTGRES_HISTORY_ONLY": ("流程", "2010+ 历史范围仅发布到 PostgreSQL。"),
     "NOT_PUBLISHED": ("流程", "仅验收模式，跳过发布后的写入。"),
     "UP_TO_DATE": ("PostgreSQL", "请求区间已经发布。"),
     "VALIDATED": ("更新验收", "隔离 DuckDB 验收通过。"),
@@ -366,8 +368,14 @@ def parser() -> argparse.ArgumentParser:
         sub.add_argument("--end", type=date.fromisoformat)
         sub.add_argument("--env-file", type=Path)
         sub.add_argument("--confirm-prod", action="store_true")
-        sub.add_argument("--scope", choices=("2010", RECENT_SCOPE), default="2010")
         sub.add_argument("--replace-market-db", action="store_true")
+    update_parser.add_argument(
+        "--scope",
+        choices=("2010", *EXTENDED_SCOPES),
+        default="2010",
+        help="2010+ 仅更新 PostgreSQL，2020+ 支持 DuckDB 同步。",
+    )
+    sync_parser.add_argument("--scope", choices=("2010", RECENT_SCOPE), default="2010")
     update_parser.add_argument("--publish", action="store_true")
     update_parser.add_argument("--strict-pit", action="store_true")
     update_parser.add_argument("--no-sync", action="store_true")
@@ -385,7 +393,7 @@ def parser() -> argparse.ArgumentParser:
     return root
 
 
-def recent(
+def extended_history(
     args: argparse.Namespace, report: dict[str, Any], env: str, apply: bool
 ) -> None:
     from data_pipeline.guards import RECENT_FIRST_DATE
@@ -402,12 +410,12 @@ def recent(
     from market_vendor_qfq import publish_vendor_month
     from validate_publish_market import DEFAULT_ENV_FILE
 
-    report["scope"] = RECENT_SCOPE
+    report["scope"] = args.scope
     report["vendor_qfq"] = stage("SKIPPED", "NOT_ATTEMPTED")
     report["archive"] = stage("SKIPPED", "NOT_ATTEMPTED")
     updating = args.command == "update"
     try:
-        start, end = check_range(args.start, args.end)
+        start, end = check_range(args.start, args.end, scope=args.scope)
         if (
             args.replace_market_db
             and (not apply or env != "prod" or start != RECENT_FIRST_DATE)
@@ -423,6 +431,7 @@ def recent(
                 end,
                 env_file=args.env_file,
                 publish=args.publish,
+                scope=args.scope,
                 strict_pit=args.strict_pit,
             )
             if not args.publish:
@@ -466,6 +475,9 @@ def recent(
                 months=vendor_months,
                 range=date_range(start, end),
             )
+            if args.scope == POSTGRES_HISTORY_SCOPE:
+                report["duckdb"] = stage("SKIPPED", "POSTGRES_HISTORY_ONLY")
+                return
             if args.no_sync:
                 report["duckdb"] = stage("SKIPPED", "SYNC_DISABLED")
                 return
@@ -599,7 +611,11 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
     }
     updating = args.command == "update"
     env = args.sync_env if updating else args.env
-    apply = (args.publish and not args.no_sync) if updating else args.apply
+    apply = (
+        args.publish and not args.no_sync and args.scope != POSTGRES_HISTORY_SCOPE
+        if updating
+        else args.apply
+    )
     if dataset != DATASET:
         report["postgresql"] = report["duckdb"] = stage(
             "SKIPPED", "UNSUPPORTED_DATASET"
@@ -612,8 +628,8 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
         report["duckdb"] = stage("FAILALL", "INVALID_ARGUMENT")
     elif env == "prod" and apply and not args.confirm_prod:
         report["duckdb"] = stage("FAILALL", "UNAUTHORIZED_WRITE")
-    elif args.scope == RECENT_SCOPE:
-        recent(args, report, env, apply)
+    elif args.scope in EXTENDED_SCOPES:
+        extended_history(args, report, env, apply)
     elif updating:
         update(args, report)
     else:

@@ -25,7 +25,7 @@ from quant_schema.market_retention_ddl import (
 from quant_schema.postgres_ddl import DAILY, PUBLICATION
 
 from data_pipeline.postgres_connection import connect_postgres
-from data_pipeline.postgres_market import PUBLICATION_LOCK
+from data_pipeline.postgres_market import PUBLICATION_LOCK, STOCK_CODE_CHANGES
 from data_pipeline.sources.tushare_src import TushareSource
 from market_history import HistoryError
 
@@ -33,6 +33,7 @@ ENDPOINT = "stk_factor"
 ROW_LIMIT = 10_000
 PRICE_COLUMNS = QFQ_VENDOR_COLUMNS[-5:]
 SOURCE_COLUMNS = ("ts_code", "trade_date", *PRICE_COLUMNS)
+RAW_PRICE_COLUMNS = ("open", "high", "low", "close")
 PARQUET_SCHEMA = pa.schema(
     [("ts_code", pa.string()), ("trade_date", pa.date32())]
     + [(key, pa.int64()) for key in ("publication_id", "input_version_id")]
@@ -43,9 +44,20 @@ PARQUET_SCHEMA = pa.schema(
 )
 
 
-def vendor_day(source: TushareSource, day: date, expected: set[str]) -> pl.DataFrame:
+def vendor_day(
+    source: TushareSource,
+    day: date,
+    expected: set[str],
+    historical_prices: Mapping[str, list[float]] | None = None,
+) -> pl.DataFrame:
+    aliases = {
+        change.historical_code: change.replacement_code
+        for change in STOCK_CODE_CHANGES
+        if day < change.effective_date and change.historical_code in expected
+    }
+    fields = (*SOURCE_COLUMNS, *RAW_PRICE_COLUMNS) if aliases else SOURCE_COLUMNS
     data = source._call(
-        ENDPOINT, trade_date=day.strftime("%Y%m%d"), fields=",".join(SOURCE_COLUMNS)
+        ENDPOINT, trade_date=day.strftime("%Y%m%d"), fields=",".join(fields)
     )
     if not set(SOURCE_COLUMNS) <= set(data.columns):
         raise HistoryError("NO_DATA", "vendor_qfq", {"trade_date": day.isoformat()})
@@ -53,18 +65,44 @@ def vendor_day(source: TushareSource, day: date, expected: set[str]) -> pl.DataF
         raise HistoryError(
             "SOURCE_ROW_LIMIT", "vendor_qfq", {"trade_date": day.isoformat()}
         )
-    data = (
-        data.select(*SOURCE_COLUMNS)
-        .filter(pl.col("ts_code").is_in(sorted(expected)))
-        .with_columns(
-            pl.col("trade_date")
-            .cast(pl.String)
-            .str.replace_all("-", "")
-            .str.strptime(pl.Date, "%Y%m%d", strict=False),
-            pl.col(PRICE_COLUMNS).cast(pl.Float64, strict=False),
-        )
+    vendor = data.filter(
+        pl.col("ts_code").is_in(sorted(expected | set(aliases.values())))
+    ).with_columns(
+        pl.col("trade_date")
+        .cast(pl.String)
+        .str.replace_all("-", "")
+        .str.strptime(pl.Date, "%Y%m%d", strict=False),
+        pl.col(PRICE_COLUMNS).cast(pl.Float64, strict=False),
+        pl.col("ts_code").alias("source_ts_code"),
+    )
+    output_columns = ("ts_code", "trade_date", "source_ts_code", *PRICE_COLUMNS)
+    data = vendor.filter(pl.col("ts_code").is_in(sorted(expected))).select(
+        output_columns
     )
     metadata = {"trade_date": day.isoformat()}
+    for historical in sorted(expected - set(data["ts_code"])):
+        replacement = aliases.get(historical)
+        reference = (historical_prices or {}).get(historical)
+        if (
+            replacement is None
+            or reference is None
+            or not set(RAW_PRICE_COLUMNS) <= set(vendor.columns)
+        ):
+            continue
+        alias = vendor.filter(pl.col("ts_code") == replacement)
+        if alias.height > 1:
+            raise HistoryError("DUPLICATE_KEY", "vendor_qfq", metadata)
+        if alias.height == 1 and alias.select(
+            pl.col(RAW_PRICE_COLUMNS).cast(pl.Float64, strict=False)
+        ).row(0) == tuple(reference):
+            data = pl.concat(
+                [
+                    data,
+                    alias.with_columns(pl.lit(historical).alias("ts_code")).select(
+                        output_columns
+                    ),
+                ]
+            )
     if set(data["trade_date"].drop_nulls()) - {day}:
         raise HistoryError("INFO_LEAKAGE", "vendor_qfq", metadata)
     if data.select(
@@ -143,7 +181,7 @@ def _accept_vendor(
                 test.register("vendor_day", frame)
                 try:
                     test.execute(
-                        f"INSERT INTO {DUCKDB_QFQ_VENDOR} SELECT ts_code,trade_date,1,?,ts_code,'stk_factor',"
+                        f"INSERT INTO {DUCKDB_QFQ_VENDOR} SELECT ts_code,trade_date,1,?,source_ts_code,'stk_factor',"
                         f"?,?,NULL,{','.join(PRICE_COLUMNS)} FROM vendor_day",
                         [raw_version, observed, observed],
                     )
@@ -173,9 +211,16 @@ def publish_vendor_month(
         with connect_postgres("READER", environment) as con, con.transaction():
             con.execute("SET TRANSACTION READ ONLY")
             by_day = con.execute(
-                f"SELECT trade_date,array_agg(ts_code ORDER BY ts_code) FROM {DAILY.table} "
+                "SELECT trade_date,array_agg(ts_code ORDER BY ts_code),"
+                "jsonb_object_agg(ts_code,jsonb_build_array(open,high,low,close)) "
+                f"FILTER (WHERE ts_code=ANY(%s)) FROM {DAILY.table} "
                 "WHERE trade_date BETWEEN %s AND %s AND version_id<=%s GROUP BY trade_date ORDER BY trade_date",
-                (first, last, raw_version),
+                (
+                    [change.historical_code for change in STOCK_CODE_CHANGES],
+                    first,
+                    last,
+                    raw_version,
+                ),
             ).fetchall()
     except HistoryError:
         raise
@@ -188,8 +233,8 @@ def publish_vendor_month(
     digest = hashlib.sha256()
     count = 0
     try:
-        for day, codes in by_day:
-            frame = vendor_day(source, day, set(codes))
+        for day, codes, historical_prices in by_day:
+            frame = vendor_day(source, day, set(codes), historical_prices)
             observed = datetime.now(UTC)
             frames.append((observed, frame))
             count += frame.height
@@ -223,14 +268,14 @@ def publish_vendor_month(
                     f"COPY {PG_QFQ_VENDOR} ({','.join(QFQ_VENDOR_COLUMNS)}) FROM STDIN"
                 ) as copy:
                     for observed, frame in frames:
-                        for code, day, *prices in frame.iter_rows():
+                        for code, day, source_code, *prices in frame.iter_rows():
                             copy.write_row(
                                 (
                                     code,
                                     day,
                                     version,
                                     raw_version,
-                                    code,
+                                    source_code,
                                     ENDPOINT,
                                     observed,
                                     observed,

@@ -25,8 +25,11 @@ from data_pipeline.db import ConfigError
 
 #: 当前 2010 研究库允许写入的最后日期（含）。
 RESEARCH_LAST_DATE: date = date(2010, 12, 31)
+POSTGRES_FIRST_DATE = date(2010, 1, 1)
+POSTGRES_HISTORY_SCOPE = "2010+"
 RECENT_SCOPE = "2020+"
 RECENT_FIRST_DATE = date(2020, 1, 1)
+EXTENDED_SCOPES = (POSTGRES_HISTORY_SCOPE, RECENT_SCOPE)
 
 #: 正式库/测试库路径环境变量及其兼容旧名。
 _PROD_DB_ENV: tuple[str, ...] = ("MARKET_DB_PATH", "DUCKDB_PATH")
@@ -44,7 +47,9 @@ def market_scope_bounds(scope: str, today: date) -> tuple[date, date]:
     """Return the inclusive data window for a supported publication scope."""
     finished = today - timedelta(days=1)
     if scope == "2010":
-        return date(2010, 1, 1), min(RESEARCH_LAST_DATE, finished)
+        return POSTGRES_FIRST_DATE, min(RESEARCH_LAST_DATE, finished)
+    if scope == POSTGRES_HISTORY_SCOPE:
+        return POSTGRES_FIRST_DATE, finished
     if scope == RECENT_SCOPE:
         return RECENT_FIRST_DATE, finished
     raise ConfigError("Unknown market data scope")
