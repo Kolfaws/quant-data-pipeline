@@ -46,6 +46,9 @@ def test_alias_only_removes_identical_vendor_duplicates(
     assert adjustments.filter(pl.col("ts_code") == change.historical_code)[
         "adj_factor"
     ].to_list() == [2.0]
+    new_code_only = bars.filter(pl.col("ts_code") == change.replacement_code)
+    rekeyed, _, changed = _align_stock_alias(day, new_code_only, factors, change)
+    assert changed and rekeyed.equals(actual)
     conflict = bars.with_columns(pl.Series("close", [1.5, 1.6]))
     with pytest.raises(ValueError, match="alias price"):
         _align_stock_alias(day, conflict, factors, change)
