@@ -97,7 +97,10 @@ REASONS = {
     "CANDIDATE_VERIFICATION_FAILED": ("DuckDB", "候选库的读回或结构验收失败。"),
     "CUTOVER_FAILED": ("DuckDB", "候选库切换到原路径失败。"),
     "CUTOVER_ACCESS_DENIED": ("DuckDB", "系统拒绝在目标路径替换 DuckDB 文件。"),
-    "CUTOVER_STATE_UNKNOWN": ("DuckDB", "文件替换完成后的读回状态需要核查。"),
+    "CUTOVER_STATE_UNKNOWN": (
+        "DuckDB",
+        "文件切换状态未确认，须核对正式路径、候选文件和归档回执。",
+    ),
     "PG_BLOCKED": ("流程", "PostgreSQL 或输入验收失败，跳过本地同步。"),
     "SYNC_DISABLED": ("流程", "已使用 --no-sync 跳过本地同步。"),
     "NOT_PUBLISHED": ("流程", "仅验收模式，跳过发布后的写入。"),

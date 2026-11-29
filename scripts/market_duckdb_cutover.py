@@ -115,6 +115,28 @@ def _has_wal(path: Path) -> bool:
     return path.with_name(f"{path.name}.wal").exists()
 
 
+def _replace_file(candidate: Path, target: Path) -> None:
+    if os.name != "nt":
+        os.replace(candidate, target)
+        return
+
+    import ctypes
+    from ctypes import wintypes
+
+    replace = ctypes.WinDLL("kernel32", use_last_error=True).ReplaceFileW
+    replace.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.LPVOID,
+    )
+    replace.restype = wintypes.BOOL
+    if not replace(str(target), str(candidate), None, 0, None, None):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 def backup_legacy(target: Path, directory: Path | None = None) -> ArchiveReceipt:
     """Create a checked local copy while a read-only DuckDB session holds the file."""
     if _has_wal(target):
@@ -266,7 +288,7 @@ def replace_market(
             original_stat.st_ino,
         ):
             raise HistoryError("ARCHIVE_SOURCE_CHANGED", "duckdb")
-        os.replace(candidate, original)
+        _replace_file(candidate, original)
     except HistoryError:
         raise
     except PermissionError as exc:
@@ -278,5 +300,12 @@ def replace_market(
         raise HistoryError(code, "duckdb") from None
     except duckdb.IOException:
         raise HistoryError("DUCKDB_BUSY", "duckdb") from None
+    except OSError as exc:
+        # ReplaceFileW can move the old file before reporting these failures.
+        if getattr(exc, "winerror", None) in (1176, 1177):
+            raise HistoryError(
+                "CUTOVER_STATE_UNKNOWN", "duckdb", receipt.report()
+            ) from None
+        raise HistoryError("CUTOVER_FAILED", "duckdb") from None
     except Exception:
         raise HistoryError("CUTOVER_FAILED", "duckdb") from None

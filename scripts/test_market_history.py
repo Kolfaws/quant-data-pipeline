@@ -131,3 +131,29 @@ def test_cutover_keeps_readable_legacy_backup(tmp_path, monkeypatch) -> None:
         assert con.execute("SELECT trade_date FROM fact_daily").fetchall() == [
             (date(2020, 1, 2),)
         ]
+
+
+def test_native_replacement_failure_preserves_recovery_receipt(
+    tmp_path, monkeypatch
+) -> None:
+    original = tmp_path / "market.duckdb"
+    candidate = tmp_path / "candidate.duckdb"
+    with duckdb.connect(str(original)) as con:
+        init_schema(con)
+        con.execute(
+            "INSERT INTO fact_daily (ts_code,trade_date,close) "
+            "VALUES ('000001.SZ',DATE '2010-01-04',12)"
+        )
+    receipt = cutover.backup_legacy(original)
+    candidate.write_bytes(b"test candidate")
+    monkeypatch.setattr(cutover, "_verify_archive", lambda *args: None)
+
+    def partial_replacement(*args):
+        failure = OSError("native replacement failed partway")
+        failure.winerror = 1176
+        raise failure
+
+    monkeypatch.setattr(cutover, "_replace_file", partial_replacement)
+    with pytest.raises(HistoryError, match="CUTOVER_STATE_UNKNOWN") as caught:
+        cutover.replace_market(candidate, receipt, {})
+    assert caught.value.evidence["sha256"] == cutover.file_sha256(receipt.backup)
