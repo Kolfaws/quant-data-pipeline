@@ -135,16 +135,26 @@ def _align_stock_alias(
                 details=details,
             )
         return bars, factors, False
-    if replacement.height and (
-        not historical.height
-        or not historical.drop("ts_code").equals(replacement.drop("ts_code"))
+    if (
+        replacement.height
+        and historical.height
+        and not historical.drop("ts_code").equals(replacement.drop("ts_code"))
     ):
         raise BatchError(
             "Stock alias price or volume conflict",
             details=details,
         )
-    if not historical.height:
+    if not historical.height and not replacement.height:
         return bars, factors, False
+    if not historical.height:
+        # The issuer disclosed a code change for the same security. The vendor
+        # can return only the new code on a historical trading day.
+        bars = bars.with_columns(
+            pl.when(pl.col("ts_code") == new)
+            .then(pl.lit(old))
+            .otherwise(pl.col("ts_code"))
+            .alias("ts_code")
+        )
     old_factor = factors.filter(pl.col("ts_code") == old)
     new_factor = factors.filter(pl.col("ts_code") == new)
     if (
