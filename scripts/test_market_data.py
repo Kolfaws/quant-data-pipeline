@@ -70,6 +70,63 @@ def already_published(config: pg.RunConfig, state: pg.ReportState) -> None:
     state.coverage = {"publication_versions": [4, VERSION, 2]}
 
 
+def test_postgres_history_never_syncs_duckdb(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import market_duckdb_cutover
+    import market_rebuild
+    import market_vendor_qfq
+    from data_pipeline.sources import tushare_src
+
+    first = date(2011, 1, 1)
+    last = date(2011, 1, 31)
+    revisions: list[tuple[date, date, int]] = []
+
+    def publish_month(config: pg.RunConfig, state: pg.ReportState) -> None:
+        assert (config.scope, config.start, config.end) == ("2010+", first, last)
+        publish(config, state)
+
+    def publish_vendor(
+        environment: dict[str, str],
+        source: object,
+        start: date,
+        end: date,
+        raw_version: int,
+    ) -> tuple[int, int]:
+        revisions.append((start, end, raw_version))
+        return VERSION + 1, 1
+
+    def reject_local(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("PostgreSQL history must not touch any local DuckDB")
+
+    monkeypatch.setattr(pg, "execute", publish_month)
+    monkeypatch.setattr(tushare_src, "TushareSource", lambda **kwargs: object())
+    monkeypatch.setattr(
+        market_duckdb_cutover, "ensure_retention_schema", lambda env: None
+    )
+    monkeypatch.setattr(market_vendor_qfq, "publish_vendor_month", publish_vendor)
+    monkeypatch.setattr(market_rebuild, "resolve_source", reject_local)
+    monkeypatch.setattr(market_rebuild, "sync_recent", reject_local)
+
+    exit_code, report = run(
+        capsys,
+        "update",
+        "--scope",
+        "2010+",
+        "--start",
+        first.isoformat(),
+        "--end",
+        last.isoformat(),
+        "--publish",
+        "--sync-env",
+        "prod",
+    )
+    assert exit_code == 0
+    assert report["postgresql"]["status"] == report["vendor_qfq"]["status"] == "PASS"
+    assert report["duckdb"]["reason"] == "POSTGRES_HISTORY_ONLY"
+    assert revisions == [(first, last, VERSION)]
+
+
 def test_update_publishes_then_appends_the_full_fixed_version(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],

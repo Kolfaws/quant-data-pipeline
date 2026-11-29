@@ -7,7 +7,11 @@ import polars as pl
 import pytest
 
 import market_duckdb_cutover as cutover
-from data_pipeline.postgres_market import _align_stock_alias
+from data_pipeline.postgres_market import (
+    STOCK_CODE_CHANGES,
+    StockCodeChange,
+    _align_stock_alias,
+)
 from init_market_db import init_schema
 from market_history import HistoryError, month_spans
 from market_vendor_qfq import _accept_vendor, vendor_day
@@ -21,27 +25,30 @@ def test_month_spans_include_leap_day_and_partial_month() -> None:
     ]
 
 
-def test_alias_only_removes_identical_vendor_duplicates() -> None:
-    day = date(2020, 1, 2)
+@pytest.mark.parametrize("change", STOCK_CODE_CHANGES)
+def test_alias_only_removes_identical_vendor_duplicates(
+    change: StockCodeChange,
+) -> None:
+    day = date(2010, 1, 4)
     bars = pl.DataFrame(
         {
-            "ts_code": ["300114.SZ", "302132.SZ"],
+            "ts_code": [change.historical_code, change.replacement_code],
             "trade_date": [day, day],
             "close": [1.5, 1.5],
         }
     )
     factors = pl.DataFrame(
-        {"ts_code": ["302132.SZ"], "trade_date": [day], "adj_factor": [2.0]}
+        {"ts_code": [change.replacement_code], "trade_date": [day], "adj_factor": [2.0]}
     )
-    actual, adjustments, changed = _align_stock_alias(day, bars, factors)
+    actual, adjustments, changed = _align_stock_alias(day, bars, factors, change)
     assert changed
-    assert actual["ts_code"].to_list() == ["300114.SZ"]
-    assert adjustments.filter(pl.col("ts_code") == "300114.SZ")[
+    assert actual["ts_code"].to_list() == [change.historical_code]
+    assert adjustments.filter(pl.col("ts_code") == change.historical_code)[
         "adj_factor"
     ].to_list() == [2.0]
     conflict = bars.with_columns(pl.Series("close", [1.5, 1.6]))
     with pytest.raises(ValueError, match="alias price"):
-        _align_stock_alias(day, conflict, factors)
+        _align_stock_alias(day, conflict, factors, change)
 
 
 class VendorSource:
@@ -81,6 +88,33 @@ def test_vendor_acceptance_can_stage_multiple_days() -> None:
     first = vendor_day(VendorSource(["20200102"]), date(2020, 1, 2), {"000001.SZ"})
     following = first.with_columns(pl.lit(date(2020, 1, 3)).alias("trade_date"))
     _accept_vendor([(observed, first), (observed, following)], 13, 2)
+
+
+def test_vendor_alias_preserves_the_source_and_checks_unadjusted_prices(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    change = STOCK_CODE_CHANGES[0]
+    source = VendorSource(["20200102"])
+    day = date(2011, 1, 4)
+    frame = source._call("stk_factor", trade_date="20200102").with_columns(
+        pl.lit(change.replacement_code).alias("ts_code"),
+        pl.lit("20110104").alias("trade_date"),
+        pl.lit(2.0).alias("open"),
+        pl.lit(3.0).alias("high"),
+        pl.lit(1.0).alias("low"),
+        pl.lit(2.5).alias("close"),
+    )
+    monkeypatch.setattr(source, "_call", lambda *_args, **_kwargs: frame)
+    codes = {change.historical_code}
+    result = vendor_day(
+        source, day, codes, {change.historical_code: [2.0, 3.0, 1.0, 2.5]}
+    )
+    assert result.select("ts_code", "source_ts_code").row(0) == (
+        change.historical_code,
+        change.replacement_code,
+    )
+    with pytest.raises(HistoryError, match="QFQ_COVERAGE_GAP"):
+        vendor_day(source, day, codes, {change.historical_code: [2.0, 3.0, 1.0, 2.4]})
 
 
 def test_cutover_requires_verified_archive_and_unchanged_original(

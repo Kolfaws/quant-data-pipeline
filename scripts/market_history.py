@@ -1,4 +1,4 @@
-"""Backfill a continuous 2020+ window through the existing isolated publisher."""
+"""Backfill a continuous date window through the existing isolated publisher."""
 
 from __future__ import annotations
 
@@ -32,8 +32,10 @@ def month_spans(start: date, end: date) -> Iterator[tuple[date, date]]:
         start = last + timedelta(days=1)
 
 
-def check_range(start: date | None, end: date | None) -> tuple[date, date]:
-    floor, ceiling = market_scope_bounds(RECENT_SCOPE, publisher._shanghai_today())
+def check_range(
+    start: date | None, end: date | None, *, scope: str = RECENT_SCOPE
+) -> tuple[date, date]:
+    floor, ceiling = market_scope_bounds(scope, publisher._shanghai_today())
     if start is None or end is None or not floor <= start <= end <= ceiling:
         raise HistoryError("INVALID_RANGE", "postgresql")
     return start, end
@@ -51,17 +53,18 @@ def publish_raw_history(
     *,
     env_file: Path | None,
     publish: bool,
+    scope: str = RECENT_SCOPE,
     strict_pit: bool = False,
     progress: Callable[[Evidence], None] = print_progress,
 ) -> list[Evidence]:
-    start, end = check_range(start, end)
+    start, end = check_range(start, end, scope=scope)
     if strict_pit:
         raise HistoryError("PIT_NOT_PROVABLE", "postgresql")
     confirmed: list[Evidence] = []
     for first, last in month_spans(start, end):
         state = publisher.ReportState("price-volume", publish_requested=publish)
         config = publisher.RunConfig(
-            "price-volume", first, last, publish, False, env_file, RECENT_SCOPE
+            "price-volume", first, last, publish, False, env_file, scope
         )
         try:
             publisher.execute(config, state)

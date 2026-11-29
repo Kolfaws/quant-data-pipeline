@@ -28,7 +28,7 @@ import duckdb
 import polars as pl
 
 from data_pipeline.core.errors import ConfigError, FetchError
-from data_pipeline.guards import RECENT_SCOPE, market_scope_bounds
+from data_pipeline.guards import EXTENDED_SCOPES, market_scope_bounds
 from data_pipeline.postgres_connection import connect_postgres, postgres_environment
 from data_pipeline.postgres_market import (
     ADJUSTMENT,
@@ -38,10 +38,7 @@ from data_pipeline.postgres_market import (
     EXCHANGES,
     PUBLICATION,
     STOCK,
-    HISTORICAL_STOCK_CODE,
-    REPLACEMENT_STOCK_CODE,
-    STOCK_CODE_CHANGE_DATE,
-    STOCK_CODE_CHANGE_NOTICE,
+    STOCK_CODE_CHANGES,
     BatchError,
     MarketBatch,
     collect_market,
@@ -285,7 +282,7 @@ class _Parser(argparse.ArgumentParser):
 def parser() -> argparse.ArgumentParser:
     root = _Parser(
         description=(
-            "Validate a bounded A-share 2010 price-volume batch in an isolated "
+            "Validate a bounded A-share price-volume batch in an isolated "
             "DuckDB file and optionally publish it through the production "
             "PostgreSQL transaction."
         )
@@ -305,7 +302,7 @@ def parser() -> argparse.ArgumentParser:
         type=_parse_date,
         help="inclusive last day (requires --start)",
     )
-    root.add_argument("--scope", choices=("2010", RECENT_SCOPE), default="2010")
+    root.add_argument("--scope", choices=("2010", *EXTENDED_SCOPES), default="2010")
     root.add_argument(
         "--publish",
         action="store_true",
@@ -609,7 +606,7 @@ def resolve_range(
     if config.start is not None and config.end is not None:
         start, end = config.start, config.end
         if (
-            config.scope == RECENT_SCOPE
+            config.scope in EXTENDED_SCOPES
             and coverage.publications
             and not coverage.missing_calendar_days
             and set(coverage.open_days) <= coverage.covered_open_days
@@ -1477,18 +1474,17 @@ def accept_batch(
 
     daily = frames[DAILY]
     adjustments = frames[ADJUSTMENT]
-    if (
-        scope == RECENT_SCOPE
-        and HISTORICAL_STOCK_CODE not in bounds
-        and REPLACEMENT_STOCK_CODE in bounds
-    ):
-        # The issuer retained the same security at the code change. Keep the
-        # source reference table intact and bound the historical trading key.
-        listed, _ = bounds[REPLACEMENT_STOCK_CODE]
-        bounds[HISTORICAL_STOCK_CODE] = (
-            listed,
-            STOCK_CODE_CHANGE_DATE - timedelta(days=1),
-        )
+    if scope in EXTENDED_SCOPES:
+        for change in STOCK_CODE_CHANGES:
+            if (
+                change.historical_code not in bounds
+                and change.replacement_code in bounds
+            ):
+                listed, _ = bounds[change.replacement_code]
+                bounds[change.historical_code] = (
+                    listed,
+                    change.effective_date - timedelta(days=1),
+                )
     _check_bar_dates(daily, DAILY, batch.start, batch.end)
     _check_bar_dates(adjustments, ADJUSTMENT, batch.start, batch.end)
     if not open_days:
@@ -1590,15 +1586,16 @@ def _lineage(batch: MarketBatch, *, strict: bool) -> dict[str, Any]:
         "source_observed_at": batch.observed_at.isoformat(),
         **(
             {
-                "stock_code_reconciliation": {
-                    "historical_code": HISTORICAL_STOCK_CODE,
-                    "replacement_code": REPLACEMENT_STOCK_CODE,
-                    "effective_date": STOCK_CODE_CHANGE_DATE.isoformat(),
-                    "notice": STOCK_CODE_CHANGE_NOTICE,
-                    "trade_dates": [
-                        day.isoformat() for day in batch.resolved_alias_days
-                    ],
-                }
+                "stock_code_reconciliation": [
+                    {
+                        "historical_code": change.historical_code,
+                        "replacement_code": change.replacement_code,
+                        "effective_date": change.effective_date.isoformat(),
+                        "notice": change.notice,
+                        "trade_dates": [day.isoformat() for day in days],
+                    }
+                    for change, days in batch.resolved_alias_days
+                ]
             }
             if batch.resolved_alias_days
             else {}
@@ -1759,7 +1756,7 @@ def execute(config: RunConfig, report: ReportState) -> None:
     today = _shanghai_today()
     _validate_explicit_range(config, today=today)
     floor, ceiling = market_scope_bounds(config.scope, today)
-    recent = config.scope == RECENT_SCOPE
+    extended = config.scope in EXTENDED_SCOPES
     report.mode = config.mode
     report.start = config.start
     report.end = config.end
@@ -1793,12 +1790,12 @@ def execute(config: RunConfig, report: ReportState) -> None:
     logging.getLogger("data_pipeline.tushare").disabled = True
     source = TushareSource(token=environment.get("TUSHARE_TOKEN"))
     proxy = ValidatingSource(
-        source, start=start, end=end, today=today, defer_listing_check=recent
+        source, start=start, end=end, today=today, defer_listing_check=extended
     )
     try:
         batch = (
             collect_market(proxy, start, end, reconcile_stock_code=True)
-            if recent
+            if extended
             else collect_market(proxy, start, end)
         )
     except BatchError as exc:

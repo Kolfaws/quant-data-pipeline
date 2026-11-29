@@ -31,13 +31,6 @@ from data_pipeline.sources.tushare_src import TushareSource
 
 EXCHANGES = {"SSE": ".SH", "SZSE": ".SZ"}
 SOURCE_LIMIT = 6000
-HISTORICAL_STOCK_CODE = "300114.SZ"
-REPLACEMENT_STOCK_CODE = "302132.SZ"
-STOCK_CODE_CHANGE_DATE = date(2025, 2, 17)
-STOCK_CODE_CHANGE_NOTICE = (
-    "https://disc.static.szse.cn/disc/disk03/finalpage/2025-02-15/"
-    "cedb693a-f5ee-4463-9682-ea33d406b569.PDF"
-)
 SCHEMA_COMPONENT = "a_share_daily"
 PUBLICATION_LOCK = 811402986858541052
 MARKET_RELATIONS = {PUBLICATION, INSTRUMENT, FACTOR_DEFINITION, FACTOR_VALUE} | {
@@ -54,12 +47,43 @@ class BatchError(ValueError):
 
 
 @dataclass(frozen=True)
+class StockCodeChange:
+    historical_code: str
+    replacement_code: str
+    effective_date: date
+    notice: str
+
+
+STOCK_CODE_CHANGES = (
+    StockCodeChange(
+        "000022.SZ",
+        "001872.SZ",
+        date(2018, 12, 26),
+        "https://static.cninfo.com.cn/finalpage/2018-12-26/1205690369.PDF",
+    ),
+    StockCodeChange(
+        "000043.SZ",
+        "001914.SZ",
+        date(2019, 12, 16),
+        "https://static.cninfo.com.cn/finalpage/2019-12-16/1207164397.PDF",
+    ),
+    StockCodeChange(
+        "300114.SZ",
+        "302132.SZ",
+        date(2025, 2, 17),
+        "https://disc.static.szse.cn/disc/disk03/finalpage/2025-02-15/"
+        "cedb693a-f5ee-4463-9682-ea33d406b569.PDF",
+    ),
+)
+
+
+@dataclass(frozen=True)
 class MarketBatch:
     start: date
     end: date
     observed_at: datetime
     frames: dict[Dataset, pl.DataFrame]
-    resolved_alias_days: tuple[date, ...] = ()
+    resolved_alias_days: tuple[tuple[StockCodeChange, tuple[date, ...]], ...] = ()
 
     def digest(self) -> str:
         digest = hashlib.sha256()
@@ -98,15 +122,17 @@ def _checked(frame: pl.DataFrame, dataset: Dataset) -> pl.DataFrame:
 
 
 def _align_stock_alias(
-    day: date, bars: pl.DataFrame, factors: pl.DataFrame
+    day: date, bars: pl.DataFrame, factors: pl.DataFrame, change: StockCodeChange
 ) -> tuple[pl.DataFrame, pl.DataFrame, bool]:
-    historical = bars.filter(pl.col("ts_code") == HISTORICAL_STOCK_CODE)
-    replacement = bars.filter(pl.col("ts_code") == REPLACEMENT_STOCK_CODE)
-    if day >= STOCK_CODE_CHANGE_DATE:
+    old, new = change.historical_code, change.replacement_code
+    historical = bars.filter(pl.col("ts_code") == old)
+    replacement = bars.filter(pl.col("ts_code") == new)
+    details = {"trade_date": day.isoformat(), "codes": [old, new]}
+    if day >= change.effective_date:
         if historical.height:
             raise BatchError(
                 "Unexpected old stock code after its change",
-                details={"trade_date": day.isoformat()},
+                details=details,
             )
         return bars, factors, False
     if replacement.height and (
@@ -115,25 +141,23 @@ def _align_stock_alias(
     ):
         raise BatchError(
             "Stock alias price or volume conflict",
-            details={"trade_date": day.isoformat()},
+            details=details,
         )
     if not historical.height:
         return bars, factors, False
-    old_factor = factors.filter(pl.col("ts_code") == HISTORICAL_STOCK_CODE)
-    new_factor = factors.filter(pl.col("ts_code") == REPLACEMENT_STOCK_CODE)
+    old_factor = factors.filter(pl.col("ts_code") == old)
+    new_factor = factors.filter(pl.col("ts_code") == new)
     if (
         old_factor.height
         and new_factor.height
         and not old_factor.drop("ts_code").equals(new_factor.drop("ts_code"))
     ):
-        raise BatchError(
-            "Stock alias adjustment conflict", details={"trade_date": day.isoformat()}
-        )
+        raise BatchError("Stock alias adjustment conflict", details=details)
     if not old_factor.height and new_factor.height:
         factors = pl.concat(
             [
                 factors,
-                new_factor.with_columns(pl.lit(HISTORICAL_STOCK_CODE).alias("ts_code")),
+                new_factor.with_columns(pl.lit(old).alias("ts_code")),
             ],
             how="vertical_relaxed",
         )
@@ -141,7 +165,7 @@ def _align_stock_alias(
     else:
         repaired = False
     return (
-        bars.filter(pl.col("ts_code") != REPLACEMENT_STOCK_CODE),
+        bars.filter(pl.col("ts_code") != new),
         factors,
         repaired or bool(replacement.height),
     )
@@ -199,7 +223,7 @@ def collect_market(
         for exchange in EXCHANGES
     }
     bars, adjustments = [], []
-    resolved_alias_days = []
+    resolved_alias_days: dict[StockCodeChange, list[date]] = {}
     for day in sorted(set.union(*open_sets.values())):
         compact = day.strftime("%Y%m%d")
         suffixes = [
@@ -215,9 +239,10 @@ def collect_market(
             pl.any_horizontal([pl.col("ts_code").str.ends_with(s) for s in suffixes])
         )
         if reconcile_stock_code:
-            bar, raw_adj, reconciled = _align_stock_alias(day, bar, raw_adj)
-            if reconciled:
-                resolved_alias_days.append(day)
+            for change in STOCK_CODE_CHANGES:
+                bar, raw_adj, reconciled = _align_stock_alias(day, bar, raw_adj, change)
+                if reconciled:
+                    resolved_alias_days.setdefault(change, []).append(day)
         if any(not bar["ts_code"].str.ends_with(suffix).any() for suffix in suffixes):
             raise BatchError(f"An open exchange has no daily bars on {day}")
         joined = bar.select("ts_code").join(
@@ -258,7 +283,7 @@ def collect_market(
         end,
         datetime.now(UTC),
         {dataset: frame.sort(dataset.key) for dataset, frame in frames.items()},
-        tuple(resolved_alias_days),
+        tuple((change, tuple(days)) for change, days in resolved_alias_days.items()),
     )
 
 
